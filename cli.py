@@ -65,6 +65,7 @@ _configure_logging()
 from acestep.handler import AceStepHandler
 from acestep.llm_inference import LLMHandler
 from acestep.inference import GenerationParams, GenerationConfig, generate_music, create_sample, format_sample
+from acestep.model_type import is_turbo_model_path
 from acestep.constants import DEFAULT_DIT_INSTRUCTION, TASK_INSTRUCTIONS
 from acestep.gpu_config import get_gpu_config, set_global_gpu_config, is_mps_platform
 import torch
@@ -1106,6 +1107,14 @@ def main():
         "seed": params_defaults.seed,
         "guidance_scale": params_defaults.guidance_scale,
         "use_adg": params_defaults.use_adg,
+        # dcw_enabled is left unset (None) here: it is resolved from the selected
+        # model (turbo vs non-turbo) once config_path is known, unless a TOML
+        # config or the wizard explicitly overrides it. See issue #1259.
+        "dcw_enabled": None,
+        "dcw_mode": params_defaults.dcw_mode,
+        "dcw_scaler": params_defaults.dcw_scaler,
+        "dcw_high_scaler": params_defaults.dcw_high_scaler,
+        "dcw_wavelet": params_defaults.dcw_wavelet,
         "shift": 3.0,
         "infer_method": params_defaults.infer_method,
         "timesteps": None,
@@ -1146,6 +1155,12 @@ def main():
         for key, value in config_from_file.items():
             setattr(args, key, value)
         args.config = cli_args.config
+        # Track whether the config file itself set use_random_seed, so an
+        # explicit `seed = 42` (singular) without it can auto-disable random
+        # seeding below instead of being silently ignored (see issue #1259).
+        # Only relevant for the TOML-config path: the wizard already prompts
+        # for seed and use_random_seed together, so it can't hit this case.
+        args._use_random_seed_explicit = "use_random_seed" in config_from_file
 
     # CLI --backend overrides config file and auto-detection
     if cli_args.backend is not None:
@@ -1208,6 +1223,22 @@ def main():
         args.batch_size = len(args.seeds)
         args.use_random_seed = False
         args.seed = -1
+    elif (
+        args.config
+        and not getattr(args, "_use_random_seed_explicit", False)
+        and args.seed is not None
+        and args.seed != -1
+        and args.use_random_seed
+    ):
+        # A TOML config gave an explicit singular `seed` without also setting
+        # use_random_seed - without this, use_random_seed's True default wins
+        # and the seed is silently ignored (see issue #1259). Mirrors the
+        # args.seeds handling above, which already does this for seed lists.
+        args.use_random_seed = False
+        print(
+            f"INFO: use_random_seed not set explicitly while seed={args.seed} was provided in "
+            f"'{args.config}'; defaulting use_random_seed to False so the seed takes effect."
+        )
 
     if args.instrumental and not args.lyrics:
         args.lyrics = "[Instrumental]"
@@ -1625,6 +1656,25 @@ def main():
             preloaded_prompt = None
         _install_prompt_edit_hook(llm_handler, instruction_path, preloaded_prompt=preloaded_prompt)
 
+    # DCW defaults to enabled in GenerationParams, but that only sounds clean on
+    # turbo models; on non-turbo (base/sft) models it produces distorted output
+    # (see issue #1259). The Gradio UI already turns DCW off for non-turbo models
+    # (acestep/ui/gradio/events/generation/model_config.py); mirror that here
+    # unless the user (via TOML config) explicitly set dcw_enabled themselves.
+    if args.dcw_enabled is None:
+        # Prefer the loaded model's own config.is_turbo flag (authoritative -
+        # it's read from the checkpoint's config.json) over guessing from the
+        # config_path string, which breaks for custom paths that don't
+        # literally contain "turbo" (e.g. a directory alias).
+        try:
+            args.dcw_enabled = dit_handler.is_turbo_model()
+        except Exception:
+            args.dcw_enabled = is_turbo_model_path(args.config_path)
+        print(
+            f"INFO: dcw_enabled not set explicitly; defaulting to {args.dcw_enabled} "
+            f"for model '{args.config_path}' (set dcw_enabled in your TOML config to override)."
+        )
+
     # --- Configure Generation ---
     params = GenerationParams(
         task_type=args.task_type,
@@ -1644,6 +1694,11 @@ def main():
         seed=args.seed,
         guidance_scale=args.guidance_scale,
         use_adg=args.use_adg,
+        dcw_enabled=args.dcw_enabled,
+        dcw_mode=args.dcw_mode,
+        dcw_scaler=args.dcw_scaler,
+        dcw_high_scaler=args.dcw_high_scaler,
+        dcw_wavelet=args.dcw_wavelet,
         cfg_interval_start=args.cfg_interval_start,
         cfg_interval_end=args.cfg_interval_end,
         shift=args.shift,
